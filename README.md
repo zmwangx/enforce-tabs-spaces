@@ -20,10 +20,20 @@ Options:
 Notes:
   • One of --tabs or --spaces must be specified; they are mutually exclusive.
   • --ext is required; only files with the given extensions are considered.
-  • Directories passed as arguments are walked recursively, and files ignored by git are skipped.
-  • If no files are provided via args or stdin, the current directory is walked with gitignore filtering.
+  • Directories are listed via git, so files git ignores are skipped; a directory outside a work tree is walked in full.
+  • Files named explicitly are always processed, whether or not git ignores them.
+  • If no files are provided via args or stdin, the current directory is used.
   • Prefer dedicated formatters (e.g., gofmt, prettier) when available; use this tool as a fallback.
 ```
+
+## How directories are expanded
+
+Directory arguments are expanded with `git ls-files --cached --others --exclude-standard`, which yields the tracked files plus the untracked ones git would not ignore. Delegating to git buys the complete exclude chain — per-directory `.gitignore`, the repository's `info/exclude`, and `core.excludesfile`, including the `$XDG_CONFIG_HOME/git/ignore` default — and keeps the cost proportional to the files of interest, since ignored directories and nested repositories are never descended into.
+
+Two consequences worth knowing:
+
+- A tracked file is processed even when a pattern matches it. `--exclude-standard` filters only the untracked half of the listing, and a file in the index should be well-formed regardless.
+- A directory outside a work tree is walked in full, with nothing excluded, so the tool still works on plain directories. If git is missing from `PATH` entirely, that same unfiltered walk applies and a warning goes to stderr.
 
 It is recommended that you use this in git pre-commit hook `.git/hooks/pre-commit`. e.g.,
 

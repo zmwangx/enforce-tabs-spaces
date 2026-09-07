@@ -7,17 +7,19 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
-	"github.com/go-git/go-billy/v5/osfs"
-	gitignore "github.com/go-git/go-git/v5/plumbing/format/gitignore"
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/pflag"
 
 	"github.com/zmwangx/enforce-tabs-spaces/internal/indent"
 )
+
+// Name of the directory holding git metadata, skipped when walking a tree.
+const _gitDir = ".git"
 
 // Global flags and state configured from command-line options.
 var (
@@ -37,8 +39,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "\nNotes:")
 	fmt.Fprintln(os.Stderr, "  • One of --tabs or --spaces must be specified; they are mutually exclusive.")
 	fmt.Fprintln(os.Stderr, "  • --ext is required; only files with the given extensions are considered.")
-	fmt.Fprintln(os.Stderr, "  • Directories passed as arguments are walked recursively, and files ignored by git are skipped.")
-	fmt.Fprintln(os.Stderr, "  • If no files are provided via args or stdin, the current directory is walked with gitignore filtering.")
+	fmt.Fprintln(os.Stderr, "  • Directories are listed via git, so files git ignores are skipped; a directory outside a work tree is walked in full.")
+	fmt.Fprintln(os.Stderr, "  • Files named explicitly are always processed, whether or not git ignores them.")
+	fmt.Fprintln(os.Stderr, "  • If no files are provided via args or stdin, the current directory is used.")
 	fmt.Fprintln(os.Stderr, "  • Prefer dedicated formatters (e.g., gofmt, prettier) when available; use this tool as a fallback.")
 }
 
@@ -103,7 +106,7 @@ func main() {
 		}
 		files = expandInputs(files)
 	} else {
-		// Walk current directory, honoring gitignore.
+		// Fall back to the current directory, honoring gitignore.
 		files, err = discoverFiles(".")
 		if err != nil {
 			fatalf("discover files: %v", err)
@@ -238,59 +241,89 @@ func fatalf(format string, args ...any) {
 	os.Exit(2)
 }
 
-// discoverFiles walks the given root, returning files that are not ignored by git and match the extension filter.
+// discoverFiles returns the files under root that git does not ignore and that match the extension filter.
+//
+// Inside a work tree the listing comes from git itself, so the full standard exclude chain applies:
+// per-directory .gitignore files, the repository's info/exclude, and core.excludesfile. Ignored
+// directories and nested repositories are never descended into, which keeps the cost proportional to
+// the files of interest rather than to everything on disk. Outside a work tree root is walked directly
+// and nothing is excluded.
 func discoverFiles(root string) (files []string, err error) { // nolint:nonamedreturns
-	// Load gitignore patterns using go-git's loader over a billy filesystem.
-	var matcher gitignore.Matcher
-	fsys := osfs.New(".")
-	var ps []gitignore.Pattern
-	ps, err = gitignore.ReadPatterns(fsys, nil)
-	if err != nil {
-		matcher = gitignore.NewMatcher(nil)
-	} else {
-		matcher = gitignore.NewMatcher(ps)
+	paths, listed := gitListFiles(root)
+	if !listed {
+		paths, err = walkFiles(root)
+		if err != nil {
+			return nil, err
+		}
 	}
+	for _, path := range paths {
+		if shouldProcess(path) {
+			files = append(files, path)
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
 
-	var paths []string
-	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
+// gitListFiles lists the files under dir that git tracks, plus those that are untracked without being
+// ignored, as paths relative to the working directory. listed is false when dir lies outside a work
+// tree or git cannot be run, leaving the caller to walk dir unfiltered.
+func gitListFiles(dir string) (files []string, listed bool) { // nolint:nonamedreturns
+	// --cached covers tracked files, --others adds untracked ones, and --exclude-standard narrows
+	// those to the ones git would not ignore. Note that --exclude-standard does not filter --cached:
+	// a tracked file stays listed even when a pattern matches it, which is what a formatter wants.
+	cmd := exec.Command("git", "-C", dir,
+		"ls-files", "--cached", "--others", "--exclude-standard", "-z")
+	out, err := cmd.Output()
+	if err != nil {
+		// Status 128 is git's generic fatal status, which covers the unremarkable case of dir
+		// sitting outside any work tree. Every other failure — git missing from PATH above all —
+		// silently costs the caller ignore filtering, so it is worth a word.
+		exitErr, isExit := errors.AsType[*exec.ExitError](err)
+		if !isExit || exitErr.ExitCode() != 128 {
+			fmt.Fprintf(os.Stderr, "warning: git ls-files %s: %v; proceeding without ignore filtering\n", dir, err)
+		}
+		return nil, false
+	}
+	// Entries are NUL-terminated rather than separated, so the final split element is empty.
+	for path := range strings.SplitSeq(string(out), "\x00") {
+		if path == "" {
+			continue
+		}
+		path = filepath.Join(dir, path)
+		// The index names entries that cannot be read as files: those deleted from the work
+		// tree but not yet staged, gitlinks standing in for nested repositories, and symlinks
+		// to nowhere. Dropping them here leaves a read failure downstream a genuine error,
+		// so that a mistyped path argument still fails loudly.
+		info, serr := os.Stat(path)
+		if serr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		files = append(files, path)
+	}
+	return files, true
+}
+
+// walkFiles returns every file under root, descending into all but git metadata directories. It
+// applies no ignore rules, and serves as the fallback for trees git declines to list.
+func walkFiles(root string) (files []string, err error) { // nolint:nonamedreturns
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
-		if path == ".git" || strings.HasPrefix(path, ".git/") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
 		if d.IsDir() {
-			// Check directory via matcher; if excluded, skip.
-			if isIgnored(matcher, path, true) {
+			if d.Name() == _gitDir {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if isIgnored(matcher, path, false) {
-			return nil
-		}
-		if shouldProcess(path) {
-			paths = append(paths, path)
-		}
+		files = append(files, path)
 		return nil
 	})
-	if walkErr != nil {
-		return nil, walkErr
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(paths)
-	return paths, nil
-}
-
-// isIgnored checks whether a path is ignored by the gitignore matcher.
-func isIgnored(m gitignore.Matcher, path string, isDir bool) bool {
-	if m == nil {
-		return false
-	}
-	parts := strings.Split(path, string(filepath.Separator))
-	return m.Match(parts, isDir)
+	return files, nil
 }
 
 // isInputFromTerminal reports whether stdin is a terminal device.
@@ -298,7 +331,8 @@ func isInputFromTerminal() bool {
 	return isatty.IsTerminal(os.Stdin.Fd()) || isatty.IsCygwinTerminal(os.Stdin.Fd())
 }
 
-// expandInputs expands directories in the input list by walking contents honoring gitignore.
+// expandInputs expands directories in the input list to their non-ignored contents. Files named
+// directly are passed through untouched, so an explicit argument is honored even when git ignores it.
 func expandInputs(inputs []string) []string {
 	var out []string
 	for _, p := range inputs {
