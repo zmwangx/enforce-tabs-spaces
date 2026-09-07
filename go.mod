@@ -1,6 +1,6 @@
 module github.com/zmwangx/enforce-tabs-spaces
 
-go 1.24.0
+go 1.27.0
 
 require (
 	github.com/go-git/go-billy/v5 v5.7.0

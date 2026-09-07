@@ -139,7 +139,7 @@ func parseExts(csv string) map[string]struct{} {
 	if csv == "" {
 		return out
 	}
-	for _, e := range strings.Split(csv, ",") {
+	for e := range strings.SplitSeq(csv, ",") {
 		e = strings.TrimSpace(e)
 		e = strings.TrimPrefix(e, ".")
 		if e == "" {

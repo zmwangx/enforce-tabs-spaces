@@ -78,10 +78,10 @@ func ConvertLeading(line []byte, mode Mode, size int) (out []byte, changed bool)
 		remSpaces := totalSpaces % size
 		// Build new prefix
 		var buf bytes.Buffer
-		for i := 0; i < newTabs; i++ {
+		for range newTabs {
 			buf.WriteByte('\t')
 		}
-		for i := 0; i < remSpaces; i++ {
+		for range remSpaces {
 			buf.WriteByte(' ')
 		}
 		out = append(buf.Bytes(), line[tabs+spaces:]...)
@@ -90,12 +90,12 @@ func ConvertLeading(line []byte, mode Mode, size int) (out []byte, changed bool)
 	case ModeSpaces:
 		// Replace each leading tab by N spaces, keep spaces as is
 		var buf bytes.Buffer
-		for i := 0; i < tabs; i++ {
-			for j := 0; j < size; j++ {
+		for range tabs {
+			for range size {
 				buf.WriteByte(' ')
 			}
 		}
-		for i := 0; i < spaces; i++ {
+		for range spaces {
 			buf.WriteByte(' ')
 		}
 		out = append(buf.Bytes(), line[tabs+spaces:]...)
